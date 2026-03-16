@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -164,17 +165,43 @@ type oidSuggestion struct {
 	Reason string
 }
 
+type progressReporter struct {
+	mu sync.Mutex
+}
+
+func (r *progressReporter) Printf(format string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	fmt.Printf(format+"\n", args...)
+}
+
+func shouldReportParseProgress(done, total int64) bool {
+	if done == 1 || done == total {
+		return true
+	}
+	interval := int64(1000)
+	if total <= 5000 {
+		interval = 250
+	}
+	return done%interval == 0
+}
+
 func RunBuild(indexPath string, rootsArg string) error {
 	roots, err := normalizeRoots(rootsArg)
 	if err != nil {
 		return err
 	}
 
-	idx, stats, err := buildIndex(roots)
+	reporter := &progressReporter{}
+	reporter.Printf("building index: %s", mustAbs(indexPath))
+	reporter.Printf("source roots: %s", strings.Join(roots, ", "))
+
+	idx, stats, err := buildIndex(roots, reporter)
 	if err != nil {
 		return err
 	}
 
+	reporter.Printf("writing compressed index to disk")
 	if err := writeIndex(indexPath, idx); err != nil {
 		return err
 	}
@@ -311,21 +338,27 @@ func normalizeRoots(input string) ([]string, error) {
 	return roots, nil
 }
 
-func buildIndex(roots []string) (*indexFile, buildStats, error) {
+func buildIndex(roots []string, reporter *progressReporter) (*indexFile, buildStats, error) {
+	reporter.Printf("scanning source roots for MIB and .oid files")
 	candidates, oidFiles, err := collectCandidateFiles(roots)
 	if err != nil {
 		return nil, buildStats{}, err
 	}
+	reporter.Printf("scan complete: %d MIB candidates, %d supplemental .oid files", len(candidates), len(oidFiles))
 
-	defs, err := parseMIBFiles(candidates)
+	reporter.Printf("parsing MIB definitions")
+	defs, err := parseMIBFiles(candidates, reporter)
 	if err != nil {
 		return nil, buildStats{}, err
 	}
+	reporter.Printf("parse complete: %d raw definitions", len(defs))
 
+	reporter.Printf("loading supplemental OID mappings")
 	seedMap, err := parseSupplementalOIDFiles(oidFiles)
 	if err != nil {
 		return nil, buildStats{}, err
 	}
+	reporter.Printf("loaded %d supplemental OID mappings", len(seedMap))
 
 	for name, oid := range seedMap {
 		if _, exists := seededOIDs[name]; !exists {
@@ -333,12 +366,14 @@ func buildIndex(roots []string) (*indexFile, buildStats, error) {
 		}
 	}
 
+	reporter.Printf("resolving OIDs and merging entries")
 	resolvedDefs, unresolved := resolveDefinitions(defs)
 	entries := mergeDefinitions(resolvedDefs)
 	sort.Slice(entries, func(i, j int) bool {
 		return compareOID(entries[i].OID, entries[j].OID) < 0 ||
 			(compareOID(entries[i].OID, entries[j].OID) == 0 && entries[i].Name < entries[j].Name)
 	})
+	reporter.Printf("resolve complete: %d resolved, %d unresolved, %d unique entries", len(resolvedDefs), len(unresolved), len(entries))
 
 	stats := buildStats{
 		CandidateFiles: len(candidates),
@@ -411,15 +446,25 @@ func isMIBCandidate(name string) bool {
 	return false
 }
 
-func parseMIBFiles(paths []string) ([]definition, error) {
+func parseMIBFiles(paths []string, reporter *progressReporter) ([]definition, error) {
+	if len(paths) == 0 {
+		reporter.Printf("no MIB candidate files found")
+		return nil, nil
+	}
+
 	workers := runtime.NumCPU()
 	if workers < 2 {
 		workers = 2
 	}
+	if workers > len(paths) {
+		workers = len(paths)
+	}
+	reporter.Printf("using %d parser workers for %d files", workers, len(paths))
 
 	in := make(chan string, workers)
 	out := make(chan parsedFile, workers)
 	errCh := make(chan error, 1)
+	var completed atomic.Int64
 
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
@@ -436,6 +481,10 @@ func parseMIBFiles(paths []string) ([]definition, error) {
 					return
 				}
 				out <- parsed
+				done := completed.Add(1)
+				if shouldReportParseProgress(done, int64(len(paths))) {
+					reporter.Printf("parsed %d/%d files (%.0f%%)", done, len(paths), float64(done)*100/float64(len(paths)))
+				}
 			}
 		}()
 	}
@@ -998,7 +1047,10 @@ func printEntry(item entry, suffix string) {
 	}
 	fmt.Printf("  primary file: %s\n", item.PrimaryPath)
 	if len(item.Paths) > 1 {
-		fmt.Printf("  all files: %s\n", strings.Join(item.Paths, " | "))
+		fmt.Printf("  all files:\n")
+		for _, path := range item.Paths {
+			fmt.Printf("    %s\n", path)
+		}
 	}
 	if suffix != "" {
 		fmt.Printf("  unmatched suffix: %s\n", suffix)
