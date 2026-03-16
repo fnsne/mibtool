@@ -14,6 +14,8 @@
 ```bash
 cd /mnt/c/jack/03\ Resource/mibtool
 go run . build
+go run . build --source ../organizedMibs
+go run . build --source ../Mibs --source ../organizedMibs
 go run . oid 1.3.6.1.4.1.12356.106.1.2.1.1.0
 go run . suggest "FortiSwitch 序號"
 go run . suggest "查 PoE 狀態"
@@ -23,6 +25,12 @@ go run . suggest "查 PoE 狀態"
 
 - `../Mibs`
 - `../organizedMibs`
+
+`build` 也可以用 flag 指定來源資料夾：
+
+- `--source <dir>`：可重複指定，也可用逗號分隔
+
+建置時會顯示掃描進度、目前解析中的檔案，以及已完成檔案數量，方便確認程序仍在執行。
 
 索引預設輸出到 SQLite 檔案：
 

@@ -78,7 +78,7 @@ func buildSQLiteIndex(indexPath string, roots []string, reporter *progressReport
 	}()
 
 	reporter.Printf("scanning source roots for MIB and .oid files")
-	candidates, oidFiles, err := collectCandidateFiles(roots)
+	candidates, oidFiles, err := collectCandidateFiles(roots, reporter)
 	if err != nil {
 		return sqliteIndexStats{}, err
 	}
@@ -130,6 +130,7 @@ func buildSQLiteIndex(indexPath string, roots []string, reporter *progressReport
 		return sqliteIndexStats{}, err
 	}
 
+	reporter.Printf("finalizing SQLite index")
 	if _, err := db.Exec(`ANALYZE`); err != nil {
 		return sqliteIndexStats{}, err
 	}
@@ -478,6 +479,7 @@ func parseMIBFilesToSQLite(db *sql.DB, paths []string, reporter *progressReporte
 		go func() {
 			defer wg.Done()
 			for path := range in {
+				reporter.reportParseActivity(path)
 				parsed, err := parseSingleMIBFile(path)
 				if err != nil {
 					select {
@@ -488,9 +490,7 @@ func parseMIBFilesToSQLite(db *sql.DB, paths []string, reporter *progressReporte
 				}
 				out <- parsed
 				done := completed.Add(1)
-				if shouldReportParseProgress(done, int64(len(paths))) {
-					reporter.Printf("parsed %d/%d files (%.0f%%)", done, len(paths), float64(done)*100/float64(len(paths)))
-				}
+				reporter.reportParseProgress(done, int64(len(paths)), path)
 			}
 		}()
 	}

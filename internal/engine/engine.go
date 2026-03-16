@@ -168,7 +168,8 @@ type oidSuggestion struct {
 }
 
 type progressReporter struct {
-	mu sync.Mutex
+	mu              sync.Mutex
+	lastStageReport map[string]time.Time
 }
 
 func (r *progressReporter) Printf(format string, args ...any) {
@@ -177,19 +178,110 @@ func (r *progressReporter) Printf(format string, args ...any) {
 	fmt.Printf(format+"\n", args...)
 }
 
+func (r *progressReporter) reportParseActivity(path string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.shouldReportStageLocked("parse-activity", time.Second) {
+		return
+	}
+	fmt.Printf("parsing file: %s\n", progressDisplayPath(path))
+}
+
+func (r *progressReporter) reportParseProgress(done, total int64, path string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !shouldReportParseProgress(done, total) && !r.shouldReportStageLocked("parse-progress", 2*time.Second) {
+		return
+	}
+	if r.lastStageReport == nil {
+		r.lastStageReport = make(map[string]time.Time)
+	}
+	r.lastStageReport["parse-progress"] = time.Now()
+	fmt.Printf("parsed %d/%d files (%.0f%%): %s\n", done, total, float64(done)*100/float64(total), progressDisplayPath(path))
+}
+
+func (r *progressReporter) reportScanProgress(path string, candidateCount, oidCount int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	discovered := int64(candidateCount + oidCount)
+	if discovered == 0 {
+		return
+	}
+	if !shouldReportScanProgress(discovered) && !r.shouldReportStageLocked("scan-progress", 2*time.Second) {
+		return
+	}
+	if r.lastStageReport == nil {
+		r.lastStageReport = make(map[string]time.Time)
+	}
+	r.lastStageReport["scan-progress"] = time.Now()
+	fmt.Printf("scan progress: %d MIB candidates, %d supplemental .oid files, current: %s\n", candidateCount, oidCount, progressDisplayPath(path))
+}
+
+func (r *progressReporter) shouldReportStageLocked(stage string, minInterval time.Duration) bool {
+	if r.lastStageReport == nil {
+		r.lastStageReport = make(map[string]time.Time)
+	}
+	last := r.lastStageReport[stage]
+	now := time.Now()
+	if !last.IsZero() && now.Sub(last) < minInterval {
+		return false
+	}
+	r.lastStageReport[stage] = now
+	return true
+}
+
 func shouldReportParseProgress(done, total int64) bool {
 	if done == 1 || done == total {
 		return true
 	}
-	interval := int64(1000)
-	if total <= 5000 {
-		interval = 250
+	interval := int64(250)
+	switch {
+	case total <= 100:
+		interval = 1
+	case total <= 500:
+		interval = 10
+	case total <= 2000:
+		interval = 25
+	case total <= 10000:
+		interval = 100
 	}
 	return done%interval == 0
 }
 
-func RunBuild(indexPath string, rootsArg string) error {
-	roots, err := normalizeRoots(rootsArg)
+func shouldReportScanProgress(discovered int64) bool {
+	if discovered == 1 {
+		return true
+	}
+	interval := int64(500)
+	switch {
+	case discovered <= 500:
+		interval = 50
+	case discovered <= 2000:
+		interval = 100
+	}
+	return discovered%interval == 0
+}
+
+func progressDisplayPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if wd, err := os.Getwd(); err == nil {
+		if rel, err := filepath.Rel(wd, path); err == nil && rel != "" && rel != "." {
+			return filepath.Clean(rel)
+		}
+	}
+	parent := filepath.Base(filepath.Dir(path))
+	base := filepath.Base(path)
+	if parent == "." || parent == string(filepath.Separator) || parent == "" {
+		return base
+	}
+	return filepath.Join(parent, base)
+}
+
+func RunBuild(indexPath string, rootArgs []string) error {
+	roots, err := normalizeRoots(rootArgs)
 	if err != nil {
 		return err
 	}
@@ -270,26 +362,27 @@ func DefaultIndexPath() string {
 	return "./mib-index.db"
 }
 
-func normalizeRoots(input string) ([]string, error) {
-	parts := strings.Split(input, ",")
-	roots := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+func normalizeRoots(inputs []string) ([]string, error) {
+	roots := make([]string, 0, len(inputs))
+	for _, input := range inputs {
+		for _, part := range strings.Split(input, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			abs, err := filepath.Abs(part)
+			if err != nil {
+				return nil, err
+			}
+			info, err := os.Stat(abs)
+			if err != nil {
+				return nil, fmt.Errorf("root not accessible: %s: %w", abs, err)
+			}
+			if !info.IsDir() {
+				return nil, fmt.Errorf("root is not a directory: %s", abs)
+			}
+			roots = append(roots, filepath.Clean(abs))
 		}
-		abs, err := filepath.Abs(part)
-		if err != nil {
-			return nil, err
-		}
-		info, err := os.Stat(abs)
-		if err != nil {
-			return nil, fmt.Errorf("root not accessible: %s: %w", abs, err)
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("root is not a directory: %s", abs)
-		}
-		roots = append(roots, filepath.Clean(abs))
 	}
 	if len(roots) == 0 {
 		return nil, errors.New("no valid roots provided")
@@ -299,7 +392,7 @@ func normalizeRoots(input string) ([]string, error) {
 
 func buildIndex(roots []string, reporter *progressReporter) (*indexFile, buildStats, error) {
 	reporter.Printf("scanning source roots for MIB and .oid files")
-	candidates, oidFiles, err := collectCandidateFiles(roots)
+	candidates, oidFiles, err := collectCandidateFiles(roots, reporter)
 	if err != nil {
 		return nil, buildStats{}, err
 	}
@@ -355,7 +448,7 @@ func buildIndex(roots []string, reporter *progressReporter) (*indexFile, buildSt
 	}, stats, nil
 }
 
-func collectCandidateFiles(roots []string) ([]string, []string, error) {
+func collectCandidateFiles(roots []string, reporter *progressReporter) ([]string, []string, error) {
 	var candidates []string
 	var oidFiles []string
 
@@ -371,8 +464,14 @@ func collectCandidateFiles(roots []string) ([]string, []string, error) {
 			switch {
 			case isMIBCandidate(name):
 				candidates = append(candidates, path)
+				if reporter != nil {
+					reporter.reportScanProgress(path, len(candidates), len(oidFiles))
+				}
 			case strings.HasSuffix(name, ".oid"):
 				oidFiles = append(oidFiles, path)
+				if reporter != nil {
+					reporter.reportScanProgress(path, len(candidates), len(oidFiles))
+				}
 			}
 			return nil
 		})
@@ -431,6 +530,7 @@ func parseMIBFiles(paths []string, reporter *progressReporter) ([]definition, er
 		go func() {
 			defer wg.Done()
 			for path := range in {
+				reporter.reportParseActivity(path)
 				parsed, err := parseSingleMIBFile(path)
 				if err != nil {
 					select {
@@ -441,9 +541,7 @@ func parseMIBFiles(paths []string, reporter *progressReporter) ([]definition, er
 				}
 				out <- parsed
 				done := completed.Add(1)
-				if shouldReportParseProgress(done, int64(len(paths))) {
-					reporter.Printf("parsed %d/%d files (%.0f%%)", done, len(paths), float64(done)*100/float64(len(paths)))
-				}
+				reporter.reportParseProgress(done, int64(len(paths)), path)
 			}
 		}()
 	}
