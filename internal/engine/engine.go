@@ -121,6 +121,8 @@ type definition struct {
 	Description string
 	FilePath    string
 	AssignExpr  string
+	BaseName    string
+	SuffixOID   string
 	ResolvedOID string
 }
 
@@ -196,25 +198,20 @@ func RunBuild(indexPath string, rootsArg string) error {
 	reporter.Printf("building index: %s", mustAbs(indexPath))
 	reporter.Printf("source roots: %s", strings.Join(roots, ", "))
 
-	idx, stats, err := buildIndex(roots, reporter)
+	result, err := buildSQLiteIndex(indexPath, roots, reporter)
 	if err != nil {
 		return err
 	}
 
-	reporter.Printf("writing compressed index to disk")
-	if err := writeIndex(indexPath, idx); err != nil {
-		return err
-	}
-
 	fmt.Printf("index written: %s\n", mustAbs(indexPath))
-	fmt.Printf("source roots: %s\n", strings.Join(idx.SourceRoots, ", "))
-	fmt.Printf("candidate mib files: %d\n", stats.CandidateFiles)
-	fmt.Printf("supplemental oid files: %d\n", stats.OIDFiles)
-	fmt.Printf("parsed definitions: %d\n", stats.ParsedDefs)
-	fmt.Printf("resolved definitions: %d\n", stats.ResolvedDefs)
-	fmt.Printf("unique entries: %d\n", idx.UniqueEntries)
-	if len(idx.UnresolvedSample) > 0 {
-		fmt.Printf("unresolved sample: %s\n", strings.Join(idx.UnresolvedSample, " | "))
+	fmt.Printf("source roots: %s\n", strings.Join(result.SourceRoots, ", "))
+	fmt.Printf("candidate mib files: %d\n", result.CandidateFiles)
+	fmt.Printf("supplemental oid files: %d\n", result.OIDFiles)
+	fmt.Printf("parsed definitions: %d\n", result.ParsedDefs)
+	fmt.Printf("resolved definitions: %d\n", result.ResolvedDefs)
+	fmt.Printf("unique entries: %d\n", result.UniqueEntries)
+	if len(result.UnresolvedSample) > 0 {
+		fmt.Printf("unresolved sample: %s\n", strings.Join(result.UnresolvedSample, " | "))
 	}
 	return nil
 }
@@ -225,43 +222,7 @@ func RunOID(indexPath string, oidArg string) error {
 		return err
 	}
 
-	idx, err := readIndex(indexPath)
-	if err != nil {
-		return err
-	}
-
-	exactMap := make(map[string][]entry, len(idx.Entries))
-	for _, item := range idx.Entries {
-		exactMap[item.OID] = append(exactMap[item.OID], item)
-	}
-
-	if matches := exactMap[query]; len(matches) > 0 {
-		fmt.Printf("exact match for %s\n", query)
-		for _, item := range matches {
-			printEntry(item, "")
-		}
-		return nil
-	}
-
-	segments := strings.Split(query, ".")
-	for i := len(segments) - 1; i >= 1; i-- {
-		prefix := strings.Join(segments[:i], ".")
-		matches := exactMap[prefix]
-		if len(matches) == 0 {
-			continue
-		}
-
-		suffix := strings.Join(segments[i:], ".")
-		fmt.Printf("closest definition for %s\n", query)
-		fmt.Printf("matched prefix: %s\n", prefix)
-		fmt.Printf("instance suffix: %s\n", suffix)
-		for _, item := range matches {
-			printEntry(item, suffix)
-		}
-		return nil
-	}
-
-	return fmt.Errorf("no matching OID definition found for %s", query)
+	return runOIDSQLite(indexPath, query)
 }
 
 func RunSuggest(indexPath string, limit int, query string) error {
@@ -269,12 +230,10 @@ func RunSuggest(indexPath string, limit int, query string) error {
 		return errors.New("suggest command requires feature text")
 	}
 
-	idx, err := readIndex(indexPath)
+	results, err := runSuggestSQLite(indexPath, query, limit)
 	if err != nil {
 		return err
 	}
-
-	results := scoreSuggestions(idx.Entries, query, limit)
 	if len(results) == 0 {
 		return fmt.Errorf("no suitable OID suggestions found for %q", query)
 	}
@@ -288,27 +247,27 @@ func RunSuggest(indexPath string, limit int, query string) error {
 }
 
 func RunStats(indexPath string) error {
-	idx, err := readIndex(indexPath)
+	stats, err := readSQLiteStats(indexPath)
 	if err != nil {
 		return err
 	}
 
 	fmt.Printf("index: %s\n", mustAbs(indexPath))
-	fmt.Printf("built at: %s\n", idx.BuiltAt.Format(time.RFC3339))
-	fmt.Printf("source roots: %s\n", strings.Join(idx.SourceRoots, ", "))
-	fmt.Printf("candidate mib files: %d\n", idx.CandidateFiles)
-	fmt.Printf("supplemental oid files: %d\n", idx.OIDFiles)
-	fmt.Printf("parsed definitions: %d\n", idx.ParsedDefs)
-	fmt.Printf("resolved definitions: %d\n", idx.ResolvedDefs)
-	fmt.Printf("unique entries: %d\n", idx.UniqueEntries)
-	if len(idx.UnresolvedSample) > 0 {
-		fmt.Printf("unresolved sample: %s\n", strings.Join(idx.UnresolvedSample, " | "))
+	fmt.Printf("built at: %s\n", stats.BuiltAt.Format(time.RFC3339))
+	fmt.Printf("source roots: %s\n", strings.Join(stats.SourceRoots, ", "))
+	fmt.Printf("candidate mib files: %d\n", stats.CandidateFiles)
+	fmt.Printf("supplemental oid files: %d\n", stats.OIDFiles)
+	fmt.Printf("parsed definitions: %d\n", stats.ParsedDefs)
+	fmt.Printf("resolved definitions: %d\n", stats.ResolvedDefs)
+	fmt.Printf("unique entries: %d\n", stats.UniqueEntries)
+	if len(stats.UnresolvedSample) > 0 {
+		fmt.Printf("unresolved sample: %s\n", strings.Join(stats.UnresolvedSample, " | "))
 	}
 	return nil
 }
 
 func DefaultIndexPath() string {
-	return "./mib-index.gob.gz"
+	return "./mib-index.db"
 }
 
 func normalizeRoots(input string) ([]string, error) {
@@ -549,6 +508,10 @@ func parseSingleMIBFile(path string) (parsedFile, error) {
 			FilePath:    mustAbs(path),
 			AssignExpr:  normalizeAssignExpr(match[3]),
 		})
+		baseName, suffixOID, resolvedOID := parseAssignExprParts(defs[len(defs)-1].AssignExpr)
+		defs[len(defs)-1].BaseName = baseName
+		defs[len(defs)-1].SuffixOID = suffixOID
+		defs[len(defs)-1].ResolvedOID = resolvedOID
 	}
 
 	return parsedFile{Definitions: defs}, nil
@@ -751,13 +714,7 @@ func scoreSuggestions(entries []entry, query string, limit int) []oidSuggestion 
 	return results
 }
 
-func scoreEntry(item entry, rawTokens []string, expandedTokens []string, phrase string) (int, string) {
-	nameText := normalizeText(item.Name)
-	moduleText := normalizeText(item.Module)
-	pathText := normalizeText(strings.Join(item.Paths, " "))
-	descText := normalizeText(item.Description)
-	allText := item.SearchText
-
+func scoreNormalizedEntry(nameText string, moduleText string, pathText string, descText string, allText string, kind string, rawTokens []string, expandedTokens []string, phrase string) (int, string) {
 	score := 0
 	matched := make([]string, 0, len(expandedTokens))
 	rawMatched := 0
@@ -836,7 +793,7 @@ func scoreEntry(item entry, rawTokens []string, expandedTokens []string, phrase 
 		}
 	}
 
-	switch item.Kind {
+	switch kind {
 	case "OBJECT-TYPE":
 		score += 12
 	case "NOTIFICATION-TYPE":
@@ -850,6 +807,20 @@ func scoreEntry(item entry, rawTokens []string, expandedTokens []string, phrase 
 	}
 
 	return score, strings.Join(uniqueStrings(matched), ", ")
+}
+
+func scoreEntry(item entry, rawTokens []string, expandedTokens []string, phrase string) (int, string) {
+	return scoreNormalizedEntry(
+		normalizeText(item.Name),
+		normalizeText(item.Module),
+		normalizeText(strings.Join(item.Paths, " ")),
+		normalizeText(item.Description),
+		item.SearchText,
+		item.Kind,
+		rawTokens,
+		expandedTokens,
+		phrase,
+	)
 }
 
 func expandQuery(query string) ([]string, []string, string) {
@@ -942,6 +913,48 @@ func cleanDescription(text string) string {
 
 func normalizeAssignExpr(expr string) string {
 	return strings.Join(strings.Fields(expr), " ")
+}
+
+func parseAssignExprParts(expr string) (string, string, string) {
+	tokens := strings.Fields(expr)
+	if len(tokens) == 0 {
+		return "", "", ""
+	}
+
+	baseName := ""
+	segments := make([]string, 0, len(tokens))
+	baseResolved := false
+
+	for _, token := range tokens {
+		token = strings.Trim(token, ",")
+		if token == "" {
+			continue
+		}
+
+		if n, ok := parseNamedNumber(token); ok {
+			segments = append(segments, strconv.Itoa(n))
+			baseResolved = true
+			continue
+		}
+		if isDecimalToken(token) {
+			segments = append(segments, token)
+			baseResolved = true
+			continue
+		}
+		if baseResolved || baseName != "" {
+			return "", "", ""
+		}
+		baseName = token
+	}
+
+	if baseName == "" {
+		if len(segments) == 0 {
+			return "", "", ""
+		}
+		return "", "", strings.Join(segments, ".")
+	}
+
+	return baseName, strings.Join(segments, "."), ""
 }
 
 func normalizeOID(value string) (string, error) {

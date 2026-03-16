@@ -24,6 +24,6 @@ go run . suggest "查 PoE 狀態"
 - `../Mibs`
 - `../organizedMibs`
 
-索引預設輸出到：
+索引預設輸出到 SQLite 檔案：
 
-- `./mib-index.gob.gz`
+- `./mib-index.db`
